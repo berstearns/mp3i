@@ -1,6 +1,11 @@
 # PLAN — Decoupled Search-Signal Service for mp3i
 
-Status: **PLAN ONLY** — nothing here is implemented yet.
+Status: **P0–P3 implemented** (2026-08-26, branch
+`feature/search-signal-service`): service at
+`services/music-search-svc/` (self-contained subproject inside this repo —
+the decoupling contract still holds: mp3i calls it by executable name
+only), thin client `mp3i sig` + pick keybindings, regression bridge
+`scripts/AUTO-sync-regressions.sh`. P4–P5 remain open.
 Date: 2026-08-26
 Owner: the maintainer (decisions)
 

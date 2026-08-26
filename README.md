@@ -273,8 +273,26 @@ scripts/AUTO-search-backtest.sh add 'query' 'expected/track.mp3' 'note'
 
 `tests/search-regressions.tsv` records each disappointing search;
 `scripts/AUTO-search-func.sh` is the single ranking function under
-iteration. See `docs/PLAN-search-signal-service.md` for the roadmap toward
-a decoupled search-signal capture service.
+iteration. See `docs/PLAN-search-signal-service.md` for the full design.
+
+## Search-signal capture (optional)
+
+A decoupled service collects a personal training dataset from your real
+searches — mp3i only calls it, never owns it:
+
+```sh
+ln -s "$PWD/services/music-search-svc/music-search-svc" ~/.local/bin/
+mp3i sig miss 'some query' no        # weak: didn't find it (top-10? no)
+mp3i sig want 'some query' 'a/b.mp3' # strong: THIS is what I wanted
+mp3i sig hit  'some query' 'a/b.mp3' # success: search worked
+mp3i sig stats                       # recall@10, MRR, counts
+scripts/AUTO-sync-regressions.sh     # ground truth -> backtest scenarios
+```
+
+Inside `mp3i pick`: `Ctrl-X` = miss, `Ctrl-W` = want, `Ctrl-Y` = success.
+Data stays in `~/.local/share/music-search-svc/` — never in this repo.
+Without the service on `$PATH`, all of this disappears and `pick` is
+unchanged.
 
 ## Contributing & privacy
 

@@ -1,5 +1,18 @@
 # NEWS — user-visible changes
 
+## Unreleased (branch feature/search-signal-service)
+
+- New decoupled service `services/music-search-svc/`: ranks the library
+  (fzf provider, per-result provenance) and captures search signals into a
+  personal JSONL dataset under `~/.local/share/music-search-svc/`
+  (weak = "didn't find it" + live top-10 answer; strong = "this is the
+  track I wanted"; success = "search worked, I picked this").
+- New CLI verbs: `mp3i sig miss|want|hit|stats|export`.
+- New `mp3i pick` keybindings (only when the service is installed):
+  `Ctrl-X` miss, `Ctrl-W` want, `Ctrl-Y` success.
+- New bridge `scripts/AUTO-sync-regressions.sh`: every ground-truth signal
+  becomes a backtest scenario in `tests/search-regressions.tsv`.
+
 ## 0.1.0 — 2026-08-26 (first public release)
 
 - Containerised MPD music stack: `mp3i` wrapper, `just` recipes, skel

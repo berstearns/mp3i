@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""music-search-svc — decoupled search + search-signal capture service.
+
+Contract: docs/PLAN-search-signal-service.md (v1, subprocess transport).
+The caller (any CLI; mp3i is one) talks JSON over stdout and never touches
+this service's storage. Three commands:
+
+    music-search-svc search   --query Q --library FILE [--k 100]
+    music-search-svc feedback (--search-id ID | --query Q --library FILE)
+                              --signal weak|strong|success
+                              [--in-top10 yes|no] [--expected P]
+                              [--selected P] [--note S]
+                              [--capture-mode explicit|implicit]
+    music-search-svc dataset  stats | export [--format jsonl|csv|regressions]
+
+Storage (never inside a caller's repo — personal data stays local):
+    $MUSIC_SEARCH_SVC_DATA, default $XDG_DATA_HOME/music-search-svc
+    (~/.local/share/music-search-svc): spool/<search_id>.json + dataset.jsonl
+
+Exit codes: 0 ok, 1 no-match on search, 2 usage/validation error.
+"""
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+SCHEMA_VERSION = 1
+SERVICE_VERSION = "0.1.0"
+DEFAULT_K = 100
+TOP_N = 10
+
+
+def data_dir() -> Path:
+    root = os.environ.get("MUSIC_SEARCH_SVC_DATA")
+    if not root:
+        xdg = os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))
+        root = str(Path(xdg) / "music-search-svc")
+    p = Path(root)
+    (p / "spool").mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def die(msg: str, code: int = 2):
+    print(f"music-search-svc: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def read_library(path: str):
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as e:
+        die(f"cannot read library file: {e}")
+    lines = [l for l in raw.decode("utf-8", "replace").splitlines() if l.strip()]
+    if not lines:
+        die(f"library file is empty: {path}")
+    return lines, hashlib.sha256(raw).hexdigest()
+
+
+# --- provider: fzf --filter --------------------------------------------------
+# The single v1 provider. Same matcher+ranking as interactive fzf, so offline
+# results are a faithful proxy for what the user saw in the picker.
+
+def fzf_version() -> str:
+    try:
+        out = subprocess.run(["fzf", "--version"], capture_output=True, text=True)
+        return out.stdout.split()[0] if out.stdout else "unknown"
+    except FileNotFoundError:
+        die("fzf is not installed (the v1 provider needs it)")
+
+
+def provider_fzf_filter(query: str, library):
+    proc = subprocess.run(
+        ["fzf", "--filter", query],
+        input="\n".join(library) + "\n",
+        capture_output=True, text=True,
+    )
+    # fzf exits 1 on "no match" — that is data, not an error.
+    if proc.returncode not in (0, 1):
+        die(f"fzf failed (exit {proc.returncode}): {proc.stderr.strip()}", 2)
+    matches = [l for l in proc.stdout.splitlines() if l]
+    provider = {
+        "entity": "fzf-filter",
+        "model": "fzf",
+        "version": fzf_version(),
+        "params": "--filter (defaults)",
+    }
+    return matches, provider
+
+
+# --- search ------------------------------------------------------------------
+
+def run_search(query: str, library_file: str, k: int) -> dict:
+    library, lib_sha = read_library(library_file)
+    matches, provider = provider_fzf_filter(query, library)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    response = {
+        "schema_version": SCHEMA_VERSION,
+        "search_id": f"sr-{stamp}-{uuid.uuid4().hex[:6]}",
+        "ts": now_iso(),
+        "query": query,
+        "k": k,
+        "library_sha256": lib_sha,
+        "library_size": len(library),
+        "results": [
+            {"rank": i + 1, "path": p, "score": None, "provider": provider}
+            for i, p in enumerate(matches[:k])
+        ],
+        "total_matches": len(matches),
+        "merge_strategy": "single-provider",
+    }
+    spool = data_dir() / "spool" / f"{response['search_id']}.json"
+    spool.write_text(json.dumps(response, ensure_ascii=False) + "\n")
+    return response
+
+
+def cmd_search(args) -> int:
+    resp = run_search(args.query, args.library, args.k)
+    json.dump(resp, sys.stdout, ensure_ascii=False, indent=None)
+    print()
+    return 0 if resp["results"] else 1
+
+
+# --- feedback ----------------------------------------------------------------
+
+def load_spool(search_id: str) -> dict:
+    spool = data_dir() / "spool" / f"{search_id}.json"
+    if not spool.is_file():
+        die(f"unknown search_id: {search_id} (no spool at {spool})")
+    return json.loads(spool.read_text())
+
+
+def rank_of(path: str, results) -> "int | None":
+    for r in results:
+        if r["path"] == path:
+            return r["rank"]
+    return None
+
+
+def parse_yesno(value: str) -> bool:
+    v = value.strip().lower()
+    if v in ("yes", "y", "true", "1"):
+        return True
+    if v in ("no", "n", "false", "0"):
+        return False
+    die(f"--in-top10 must be yes|no, got: {value!r}")
+
+
+def cmd_feedback(args) -> int:
+    if args.signal == "weak":
+        if args.expected or args.selected:
+            die("weak signal takes no --expected/--selected")
+        if args.in_top10 is None:
+            if sys.stdin.isatty():
+                answer = input("is your expected result in the top 10? [y/n] ")
+                args.in_top10 = answer
+            else:
+                die("weak signal requires --in-top10 yes|no (no TTY to ask)")
+    elif args.signal == "strong":
+        if not args.expected:
+            die("strong signal requires --expected FULL/PATH")
+    elif args.signal == "success":
+        if not args.selected:
+            die("success signal requires --selected FULL/PATH")
+
+    if args.search_id:
+        search = load_spool(args.search_id)
+    elif args.query:
+        if not args.library:
+            die("one-shot feedback (--query) also needs --library FILE")
+        search = run_search(args.query, args.library, args.k)
+    else:
+        die("feedback needs --search-id or --query")
+
+    results = search["results"]
+    record = {
+        "schema_version": SCHEMA_VERSION,
+        "ts": now_iso(),
+        "search_id": search["search_id"],
+        "query": search["query"],
+        "signal": args.signal,
+        "expected_path": args.expected,
+        "selected_path": args.selected,
+        "expected_rank": None,
+        "in_top10": None,
+        "in_top10_source": None,
+        "note": args.note or "",
+        "capture_mode": args.capture_mode,
+        "results": results,
+        "env": {
+            "service_version": SERVICE_VERSION,
+            "library_sha256": search["library_sha256"],
+            "library_size": search["library_size"],
+        },
+    }
+    if args.signal == "weak":
+        record["in_top10"] = parse_yesno(args.in_top10)
+        record["in_top10_source"] = "user"
+    else:
+        target = args.expected if args.signal == "strong" else args.selected
+        rank = rank_of(target, results)
+        record["expected_rank"] = rank
+        record["in_top10"] = rank is not None and rank <= TOP_N
+        record["in_top10_source"] = "computed"
+
+    with (data_dir() / "dataset.jsonl").open("a") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    summary = {k: record[k] for k in
+               ("search_id", "query", "signal", "expected_rank",
+                "in_top10", "in_top10_source", "capture_mode")}
+    summary["logged"] = True
+    json.dump(summary, sys.stdout, ensure_ascii=False)
+    print()
+    return 0
+
+
+# --- dataset -----------------------------------------------------------------
+
+def load_dataset():
+    ds = data_dir() / "dataset.jsonl"
+    if not ds.is_file():
+        return []
+    return [json.loads(l) for l in ds.read_text().splitlines() if l.strip()]
+
+
+def cmd_dataset(args) -> int:
+    rows = load_dataset()
+    if args.action == "stats":
+        ranked = [r for r in rows if r["signal"] in ("strong", "success")]
+        with_rank = [r for r in ranked if r["expected_rank"]]
+        stats = {
+            "total": len(rows),
+            "by_signal": {s: sum(1 for r in rows if r["signal"] == s)
+                          for s in ("weak", "strong", "success")},
+            "weak_in_top10_rate": (
+                sum(1 for r in rows if r["signal"] == "weak" and r["in_top10"])
+                / max(1, sum(1 for r in rows if r["signal"] == "weak"))),
+            "recall_at_10": (sum(1 for r in ranked if r["in_top10"])
+                             / max(1, len(ranked))),
+            "mrr": (sum(1 / r["expected_rank"] for r in with_rank)
+                    / max(1, len(ranked))),
+            "provider_versions": sorted({
+                res["provider"]["version"]
+                for r in rows for res in r["results"]}),
+            "dataset_file": str(data_dir() / "dataset.jsonl"),
+        }
+        json.dump(stats, sys.stdout, ensure_ascii=False, indent=2)
+        print()
+        return 0
+
+    # export
+    if args.format == "jsonl":
+        for r in rows:
+            print(json.dumps(r, ensure_ascii=False))
+    elif args.format == "csv":
+        w = csv.writer(sys.stdout)
+        w.writerow(["ts", "search_id", "query", "signal", "expected_path",
+                    "selected_path", "expected_rank", "in_top10",
+                    "in_top10_source", "capture_mode", "note"])
+        for r in rows:
+            w.writerow([r[k] for k in
+                        ("ts", "search_id", "query", "signal", "expected_path",
+                         "selected_path", "expected_rank", "in_top10",
+                         "in_top10_source", "capture_mode", "note")])
+    elif args.format == "regressions":
+        # Bridge to a backtest TSV: every ground-truth signal is a scenario.
+        # Columns match tests/search-regressions.tsv in the mp3i repo:
+        # query, expected, max_rank, date, note.
+        for r in rows:
+            if r["signal"] not in ("strong", "success"):
+                continue
+            path = r["expected_path"] or r["selected_path"]
+            if not path:
+                continue
+            note = r["note"] or f"from {r['signal']} signal {r['search_id']}"
+            print(f"{r['query']}\t{path}\t{TOP_N}\t{r['ts'][:10]}\t{note}")
+    return 0
+
+
+# --- main --------------------------------------------------------------------
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="music-search-svc",
+                                 description=__doc__.splitlines()[0])
+    ap.add_argument("--version", action="version",
+                    version=f"music-search-svc {SERVICE_VERSION}")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("search", help="rank the library for a query")
+    s.add_argument("--query", required=True)
+    s.add_argument("--library", required=True, help="file: one track per line")
+    s.add_argument("--k", type=int, default=DEFAULT_K)
+    s.set_defaults(fn=cmd_search)
+
+    f = sub.add_parser("feedback", help="label a search with a signal")
+    f.add_argument("--search-id")
+    f.add_argument("--query", help="one-shot: run the search now, then label")
+    f.add_argument("--library", help="library file for one-shot form")
+    f.add_argument("--k", type=int, default=DEFAULT_K)
+    f.add_argument("--signal", required=True,
+                   choices=["weak", "strong", "success"])
+    f.add_argument("--in-top10", dest="in_top10",
+                   help="weak only: yes|no, answered live by the user")
+    f.add_argument("--expected", help="strong only: the track you wanted")
+    f.add_argument("--selected", help="success only: the track you picked")
+    f.add_argument("--note", default="")
+    f.add_argument("--capture-mode", default="explicit",
+                   choices=["explicit", "implicit"])
+    f.set_defaults(fn=cmd_feedback)
+
+    d = sub.add_parser("dataset", help="inspect or export the dataset")
+    d.add_argument("action", choices=["stats", "export"])
+    d.add_argument("--format", default="jsonl",
+                   choices=["jsonl", "csv", "regressions"])
+    d.set_defaults(fn=cmd_dataset)
+
+    args = ap.parse_args()
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

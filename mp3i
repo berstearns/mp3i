@@ -30,6 +30,14 @@
 #   mp3i shell              bash prompt with mpd running
 #   mp3i howto [filter]     recipes for combined use cases, e.g. `mp3i howto random`
 #
+# Search-signal capture (needs `music-search-svc` on PATH; optional otherwise):
+#   mp3i sig miss 'query' yes|no      "didn't find it" — was the expected
+#                                     result in the top 10? you answer live
+#   mp3i sig want 'query' 'a/b.mp3'   "THIS is what I wanted" (ground truth)
+#   mp3i sig hit  'query' 'a/b.mp3'   "search worked; I picked this"
+#   mp3i sig stats                    dataset counts / recall@10 / MRR
+#   Inside `mp3i pick`: Ctrl-X = miss, Ctrl-W = want, Ctrl-Y = hit.
+#
 # Inside the rmpc TUI, `m` is the action prefix for the item under the cursor:
 #   mp play now   mt top of queue   ml save for later   ma append   mR replace
 #   mb back — undoes the last of those, queue and playback position included
@@ -68,6 +76,26 @@ done
 
 is_running() {
     [ -n "$(docker ps -q -f "name=^${CONTAINER}$" -f status=running 2>/dev/null)" ]
+}
+
+# --- search-signal service (decoupled; see docs/PLAN-search-signal-service.md)
+# mp3i knows the executable NAME and nothing else: no ranking logic, no dataset
+# paths. Absent service = every capture feature quietly disappears.
+SVC="${MP3I_SEARCH_SVC:-music-search-svc}"
+svc_ok() { command -v "$SVC" >/dev/null 2>&1; }
+
+# The service ranks a caller-supplied library file; the caller owns "what is
+# the library". Ours is MPD's track list, same source `pick` browses.
+svc_library() {   # prints a temp file path holding one track per line
+    local f
+    f="$(mktemp "${TMPDIR:-/tmp}/mp3i-sig-lib.XXXXXX")"
+    if ! docker exec "$CONTAINER" mpc -h 127.0.0.1 -p 6600 listall >"$f" 2>/dev/null \
+       || [ ! -s "$f" ]; then
+        rm -f "$f"
+        echo "mp3i sig: cannot read the library — is the daemon up? (mp3i up)" >&2
+        return 1
+    fi
+    echo "$f"
 }
 
 # --- shared docker arguments ------------------------------------------------
@@ -518,6 +546,50 @@ EOF
         _mpc status | head -2
         exit 0
         ;;
+    sig)
+        # Thin client for the decoupled search-signal service. ALL logic
+        # (ranking, provenance, dataset) lives in music-search-svc; this verb
+        # only snapshots the library and forwards arguments.
+        shift
+        svc_ok || {
+            echo "mp3i sig: '$SVC' not on PATH." >&2
+            echo "mp3i sig: install it: ln -s \$REPO/services/music-search-svc/music-search-svc ~/.local/bin/" >&2
+            exit 2
+        }
+        sub="${1:-}"; [ $# -gt 0 ] && shift
+        case "$sub" in
+            miss|want|hit)
+                q="${1:?usage: mp3i sig $sub 'query' <arg> [note] — see mp3i --help}"
+                lib="$(svc_library)" || exit 1
+                trap 'rm -f "$lib"' EXIT
+                case "$sub" in
+                    # weak: 2nd arg answers "expected in top 10?"; omitted on
+                    # a TTY, the service asks you live.
+                    miss)
+                        if [ -n "${2:-}" ]; then
+                            "$SVC" feedback --query "$q" --library "$lib" \
+                                   --signal weak --in-top10 "$2" --note "${3:-}"
+                        else
+                            "$SVC" feedback --query "$q" --library "$lib" \
+                                   --signal weak --note "${3:-}"
+                        fi ;;
+                    want)
+                        p="${2:?usage: mp3i sig want 'query' 'full/path.mp3' [note]}"
+                        "$SVC" feedback --query "$q" --library "$lib" \
+                               --signal strong --expected "$p" --note "${3:-}" ;;
+                    hit)
+                        p="${2:?usage: mp3i sig hit 'query' 'full/path.mp3' [note]}"
+                        "$SVC" feedback --query "$q" --library "$lib" \
+                               --signal success --selected "$p" --note "${3:-}" ;;
+                esac ;;
+            stats)  "$SVC" dataset stats ;;
+            export) "$SVC" dataset export "$@" ;;
+            *)
+                echo "mp3i sig: miss|want|hit|stats|export (see mp3i --help)" >&2
+                exit 2 ;;
+        esac
+        exit 0
+        ;;
     pick)
         # Interactive fuzzy browser over the whole library.
         #   type          filter          Tab      multi-select
@@ -580,6 +652,20 @@ EOF
         [ "$KEEP" -eq 1 ] && hdr="$hdr  |  Esc=quit"
         query="${*:-}"
 
+        # Search-signal captures, only when the service is installed — absent
+        # service leaves pick byte-for-byte unchanged. fzf shell-quotes {q}
+        # (current query) and {} (highlighted track) itself; output goes to
+        # the tty so the summary is visible before fzf repaints.
+        self="$(command -v mp3i || printf '%s' "$0")"
+        sig_binds=()
+        if svc_ok; then
+            hdr="$hdr  |  ^X=missed  ^W=wanted-this  ^Y=success"
+            sig_binds+=( --bind "ctrl-x:execute(printf 'expected in top 10? [y/n] ' >/dev/tty; \
+read -r a </dev/tty; \"$self\" sig miss {q} \"\$a\" >/dev/tty 2>&1; sleep 1)" )
+            sig_binds+=( --bind "ctrl-w:execute(\"$self\" sig want {q} {} >/dev/tty 2>&1; sleep 1)" )
+            sig_binds+=( --bind "ctrl-y:execute(\"$self\" sig hit  {q} {} >/dev/tty 2>&1; sleep 1)" )
+        fi
+
         while :; do
             # --print-query puts the typed query on line 1, so a keep-mode
             # round can reopen where the last one left off instead of
@@ -587,7 +673,8 @@ EOF
             out="$(printf '%s\n' "$tracks" \
                   | fzf --multi --reverse --height=90% \
                         --prompt='tracks> ' --query="$query" --print-query \
-                        --expect=ctrl-a,ctrl-s --header="$hdr")" && rc=0 || rc=$?
+                        --expect=ctrl-a,ctrl-s --header="$hdr" \
+                        ${sig_binds[@]+"${sig_binds[@]}"})" && rc=0 || rc=$?
             query="$(printf '%s' "$out" | sed -n 1p)"
             key="$(printf '%s' "$out" | sed -n 2p)"
             sel="$(printf '%s' "$out" | tail -n +3)"

@@ -8,3 +8,7 @@ tests/library-snapshot.txt
 # Logs and scratch
 *.log
 *.tmp
+
+# Python bytecode
+__pycache__/
+*.pyc
