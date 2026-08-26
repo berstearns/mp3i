@@ -12,3 +12,7 @@ tests/library-snapshot.txt
 # Python bytecode
 __pycache__/
 *.pyc
+
+# ranker-lab: personal benchmark data and reports stay local
+ranker-lab/data/
+ranker-lab/reports/

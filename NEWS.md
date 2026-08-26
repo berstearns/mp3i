@@ -12,6 +12,11 @@
   `Ctrl-X` miss, `Ctrl-W` want, `Ctrl-Y` success.
 - New bridge `scripts/AUTO-sync-regressions.sh`: every ground-truth signal
   becomes a backtest scenario in `tests/search-regressions.tsv`.
+- New `ranker-lab/` (branch `feature/ranker-lab`): fully decoupled offline
+  benchmark suite for selecting the search/recommendation function —
+  ranker registry (`fzf` baseline, `toknorm`, `tfidf3`), metrics
+  (recall@1/@10, MRR, mean rank, coverage, latency), one-boundary ingest,
+  winner rule, synthetic fixtures. Personal data stays gitignored.
 
 ## 0.1.0 — 2026-08-26 (first public release)
 

@@ -1,0 +1,8 @@
+{"query": "be that guy", "expected": "be-that-guy.mp3", "library": "ranker-lab/fixtures/library.txt", "source": "fixture"}
+{"query": "blue morning", "expected": "jazz/blue-morning.mp3", "library": "ranker-lab/fixtures/library.txt", "source": "fixture"}
+{"query": "stone classic", "expected": "rock/stone-cold-classic.mp3", "library": "ranker-lab/fixtures/library.txt", "source": "fixture"}
+{"query": "beh that guy", "expected": "be-that-guy.mp3", "library": "ranker-lab/fixtures/library.txt", "source": "fixture"}
+{"query": "guy that be", "expected": "be-that-guy.mp3", "library": "ranker-lab/fixtures/library.txt", "source": "fixture"}
+{"query": "rain", "expected": "ambient/quiet-rain.mp3", "library": "ranker-lab/fixtures/library.txt", "source": "fixture"}
+{"query": "deep dive 2", "expected": "podcasts/deep-dive-episode-02.mp3", "library": "ranker-lab/fixtures/library.txt", "source": "fixture"}
+{"query": "night drive", "expected": "electronic/night-drive-synthwave.mp3", "library": "ranker-lab/fixtures/library.txt", "source": "fixture"}
