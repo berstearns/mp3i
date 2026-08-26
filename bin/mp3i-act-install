@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Wire the mp3i-act keybinds into rmpc's config.ron, idempotently.
+
+The config is generated once from `rmpc config` and then belongs to the user
+(see entrypoint.sh), so this cannot ship a hand-written file — it has to patch
+whatever is already sitting beside the music. It runs on every container start
+and is a no-op once the marker is present, which means an existing install picks
+the keys up without anyone re-seeding anything.
+
+Ownership rule: the block is re-inserted only when MARKER is absent. Edit the
+keys inside it freely; they survive. Delete the whole block including MARKER and
+it comes back on the next start — that is the reset path.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import sys
+
+MARKER = "mp3i actions"
+
+# Keyed by the rmpc key so a verb added in a later version can be merged into a
+# block that is already in the user's config — see merge_missing().
+BINDS = [
+    ("mp", "play",    "mp3i: play this now (queue kept)"),
+    ("mt", "top",     "mp3i: put on top of the queue"),
+    ("ml", "later",   "mp3i: save for later"),
+    ("ma", "append",  "mp3i: append to the queue"),
+    ("mR", "replace", "mp3i: replace the queue with this"),
+    ("mb", "back",    "mp3i: undo the last action (twice = redo)"),
+    ("mh", "help",    "mp3i: show the mp3i keys/verbs (press again = next page)"),
+]
+
+
+def bind_line(key: str, verb: str, desc: str) -> str:
+    cmd = f'ExternalCommand(command: ["mp3i-act", "{verb}"],'
+    return f'            "{key}":{" " * (10 - len(key))}{cmd:<48} description: "{desc}"),\n'
+
+
+BLOCK = (
+    f"            // --- {MARKER} --- see `mp3i-act`; keys here are yours to edit,\n"
+    "            // new verbs get appended to this block on container start.\n"
+    + "".join(bind_line(*b) for b in BINDS)
+)
+
+GLOBAL_RE = re.compile(r"^(\s*)global:\s*\{\s*$")
+MARKER_RE = re.compile(rf"^\s*//\s*---\s*{re.escape(MARKER)}\s*---")
+
+
+def main() -> int:
+    cfg = os.environ.get("XDG_CONFIG_HOME", "/music/.mp3i")
+    path = os.path.join(cfg, "rmpc", "config.ron")
+
+    if not os.path.isfile(path):
+        # Nothing seeded yet — rmpc is running on its built-in defaults. Saying
+        # so beats patching a file into existence that rmpc may not even read.
+        print(f"mp3i-act: no {path}; skipping keybind install", file=sys.stderr)
+        return 0
+
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+
+    lines = text.splitlines(keepends=True)
+
+    if MARKER in text:
+        # The block is already there, so the keys belong to the user — but a new
+        # mp3i version bringing a new verb must still reach an existing install,
+        # and only the verbs genuinely absent may be added. Anything the user
+        # rebound or deleted on purpose stays that way.
+        missing = [b for b in BINDS if f'"mp3i-act", "{b[1]}"' not in text]
+        if not missing:
+            return 0
+        for i, line in enumerate(lines):
+            if MARKER_RE.match(line):
+                lines.insert(i + 2, "".join(bind_line(*b) for b in missing))
+                break
+        else:
+            return 0
+        shutil.copy2(path, path + ".mp3i-bak")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("".join(lines))
+        print(
+            "mp3i-act: added new action keybind(s): "
+            + ", ".join(b[0] for b in missing),
+            file=sys.stderr,
+        )
+        return 0
+
+    for i, line in enumerate(lines):
+        if GLOBAL_RE.match(line):
+            lines.insert(i + 1, BLOCK)
+            break
+    else:
+        print(
+            f"mp3i-act: could not find a 'global: {{' block in {path}; "
+            "add the mp3i-act keybinds by hand (see `mp3i-act` header)",
+            file=sys.stderr,
+        )
+        return 0
+
+    # The config is the user's file and a bad patch would cost them their whole
+    # rmpc setup, so keep the last known-good copy next to it.
+    shutil.copy2(path, path + ".mp3i-bak")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("".join(lines))
+    print(f"mp3i-act: installed action keybinds into {path}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

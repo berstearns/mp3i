@@ -1,0 +1,698 @@
+#!/usr/bin/env bash
+# mp3i — run the containerised MPD music stack.
+#
+# Host contact surface, deliberately minimal:
+#   * ONE shared folder ...... $MP3I_MUSIC (default ~/Music) -> /music
+#   * ONE socket ............. the PipeWire socket, required for any audio
+#
+# Everything the stack persists — MPD database, playlists, beets catalog, the
+# sqlite index — is written under <music>/.mp3i/. No Docker volume, no second
+# bind mount. Move the folder and the setup moves with it.
+#
+# DAEMON MODE (needed for playback to outlive a command):
+#   mp3i up                 start the long-lived container; MPD keeps running
+#   mp3i down               stop it (MPD shuts down cleanly and flushes its db)
+#   mp3i status             is it up?
+#
+# Once `up`, every command below runs INSIDE that container via docker exec, so
+# playback continues after the command returns. Without `up`, each command runs
+# in a throwaway container and MPD dies with it — fine for indexing, useless for
+# listening.
+#
+#   mp3i                    rmpc (default client)
+#   mp3i ncmpcpp            ncmpcpp + spectrum visualizer
+#   mp3i pl play phonk      resolve a playlist and play it
+#   mp3i pl ls              list playlists
+#   mp3i mpc toggle         one-shot control
+#   mp3i scan               full library scan, blocks until complete
+#   mp3i beet ls rock       query the catalog
+#   mp3i act later          save what's playing for later (see mp3i-act)
+#   mp3i shell              bash prompt with mpd running
+#   mp3i howto [filter]     recipes for combined use cases, e.g. `mp3i howto random`
+#
+# Inside the rmpc TUI, `m` is the action prefix for the item under the cursor:
+#   mp play now   mt top of queue   ml save for later   ma append   mR replace
+#   mb back — undoes the last of those, queue and playback position included
+#
+# Flags (before the command):
+#   --no-audio              skip the PipeWire socket (silent; for indexing)
+#   --expose-mpd            publish 127.0.0.1:6600 for host mpc / xmobar
+#   --music <dir>           share a different folder
+
+set -euo pipefail
+
+# The header comment above IS the help text — printed by -h so there is one
+# source of truth. Stops at the first line that is not a comment.
+usage() {
+    awk 'NR == 1 { next }
+         /^#/    { sub(/^# ?/, ""); print; next }
+                 { exit }' "$0"
+}
+
+IMAGE="${MP3I_IMAGE:-mp3i:latest}"
+MUSIC="${MP3I_MUSIC:-$HOME/Music}"
+CONTAINER="${MP3I_CONTAINER:-mp3i}"
+WANT_AUDIO=1
+EXPOSE_MPD=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --no-audio)   WANT_AUDIO=0; shift ;;
+        --expose-mpd) EXPOSE_MPD=1; shift ;;
+        --music)      MUSIC="${2:?--music needs a directory}"; shift 2 ;;
+        -h|--help)    usage; exit 0 ;;
+        --)           shift; break ;;
+        *)            break ;;
+    esac
+done
+
+is_running() {
+    [ -n "$(docker ps -q -f "name=^${CONTAINER}$" -f status=running 2>/dev/null)" ]
+}
+
+# --- shared docker arguments ------------------------------------------------
+
+mount_args() {
+    if [ ! -d "$MUSIC" ]; then
+        echo "mp3i: music folder '$MUSIC' does not exist." >&2
+        echo "mp3i: create it, or pass --music <dir>." >&2
+        exit 1
+    fi
+    local root
+    root="$(cd "$MUSIC" && pwd -P)"   # resolve symlinks; docker needs a real path
+
+    ARGS=(
+        --user "$(id -u):$(id -g)"
+        --volume "$root:/music"
+        --env "TERM=${TERM:-xterm-256color}"
+    )
+
+    if [ "$WANT_AUDIO" -eq 1 ]; then
+        local rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+        # PulseAudio compatibility socket, NOT native PipeWire. The native
+        # protocol fails across a container boundary here ("Failed to connect
+        # stream: Invalid argument") — host libpipewire 1.6.6 vs container
+        # 1.6.8, plus /run/user/1000 landing root-owned inside the container.
+        # The pulse protocol (v35 both sides) is version-tolerant and works.
+        if [ -S "$rt/pulse/native" ]; then
+            ARGS+=( --volume "$rt/pulse/native:/run/user/1000/pulse/native"
+                    --env "PULSE_SERVER=unix:/run/user/1000/pulse/native" )
+        else
+            echo "mp3i: WARNING — no PulseAudio socket at $rt/pulse/native;" >&2
+            echo "mp3i: there will be NO AUDIO. Is pipewire-pulse running?" >&2
+        fi
+        # Native socket too, for anything that prefers it. Not what MPD uses.
+        [ -S "$rt/pipewire-0" ] && \
+            ARGS+=( --volume "$rt/pipewire-0:/run/user/1000/pipewire-0" )
+        ARGS+=( --env "XDG_RUNTIME_DIR=/run/user/1000" )
+    fi
+
+    # Off by default: unpublished, MPD is reachable only from inside.
+    if [ "$EXPOSE_MPD" -eq 1 ]; then
+        ARGS+=( --publish 127.0.0.1:6600:6600 )
+    fi
+}
+
+# --- daemon lifecycle -------------------------------------------------------
+
+case "${1:-}" in
+    up)
+        if is_running; then
+            echo "mp3i: already up (container '$CONTAINER')"
+            exit 0
+        fi
+        docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+        mount_args
+        docker run -d --name "$CONTAINER" "${ARGS[@]}" "$IMAGE" daemon >/dev/null
+        # Confirm MPD actually answered rather than reporting success blindly.
+        for _ in $(seq 1 50); do
+            if docker exec "$CONTAINER" mpc -h 127.0.0.1 -p 6600 status \
+                 >/dev/null 2>&1; then
+                echo "mp3i: up — MPD running in container '$CONTAINER'"
+                exit 0
+            fi
+            sleep 0.2
+        done
+        echo "mp3i: ERROR — container started but MPD never answered on 6600." >&2
+        echo "mp3i: docker logs $CONTAINER" >&2
+        exit 1
+        ;;
+    down)
+        if ! is_running; then
+            echo "mp3i: not running"
+            docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+            exit 0
+        fi
+        # SIGTERM -> entrypoint trap -> mpd --kill -> database flushed.
+        docker stop "$CONTAINER" >/dev/null
+        docker rm "$CONTAINER" >/dev/null 2>&1 || true
+        echo "mp3i: down (MPD shut down cleanly, database flushed)"
+        exit 0
+        ;;
+    status)
+        if is_running; then
+            echo "mp3i: up"
+            docker exec "$CONTAINER" mpc -h 127.0.0.1 -p 6600 status
+        else
+            echo "mp3i: down — start it with: mp3i up"
+        fi
+        exit 0
+        ;;
+    howto|recipes)
+        # Combinatorial use cases: `mp3i howto` lists all, `mp3i howto random`
+        # filters (case-insensitive, whole recipe block shown on match).
+        shift
+        recipes() { cat <<'EOF'
+play ALL songs shuffled (random order, whole library):
+    mp3i clear && mp3i mpc add / && mp3i shuffle && mp3i resume
+    # or keep the queue ordered and let MPD pick randomly instead:
+    mp3i random on && mp3i resume
+
+play a playlist shuffled:
+    mp3i pl play phonk && mp3i shuffle && mp3i resume
+
+play everything by one search term, first match immediately:
+    mp3i ms -p 'naruto'
+
+queue every match of a search, then play:
+    mp3i pick 'phonk'          # fzf multi-select, Tab to mark, Enter to queue
+
+endless background music (random + don't stop at queue end):
+    mp3i random on && mp3i repeat on && mp3i resume
+
+play one song then stop:
+    mp3i single on && mp3i ms -p 'wind'
+
+listen "radio style", consuming the queue as it plays:
+    mp3i consume on && mp3i random on && mp3i resume
+
+save what's playing for later, keep listening:
+    mp3i act later
+
+restart playback after a reboot:
+    mp3i up && mp3i resume
+
+quick volume from the host:
+    mp3i vol 80    # MPD volume; host volume is `vol 80` (volume_inspect.sh)
+EOF
+        }
+        if [ $# -gt 0 ]; then
+            recipes | awk -v RS= -v ORS='\n\n' -v q="$*" 'tolower($0) ~ tolower(q)'
+        else
+            recipes
+        fi
+        exit 0
+        ;;
+    next|prev|previous|pause|toggle|stop|current|queue|volume|vol|seek|\
+    random|repeat|single|consume|clear|shuffle|crop|listall|resume|continue)
+        # Bare shortcuts for the verbs used constantly: `mp3i next` instead of
+        # `mp3i mpc next`. Everything else still goes through `mp3i mpc <cmd>`.
+        # `play` is deliberately NOT here — it has its own richer resolver.
+        if ! is_running; then
+            echo "mp3i: down — start it with: mp3i up" >&2
+            exit 1
+        fi
+        cmd="$1"; shift
+        case "$cmd" in
+            previous)        cmd=prev ;;
+            queue)           cmd=playlist ;;
+            vol)             cmd=volume ;;
+            resume|continue) cmd=play ;;   # bare `mpc play` resumes the queue
+        esac
+        TF=(--interactive)
+        [ -t 0 ] && [ -t 1 ] && TF=(--interactive --tty)
+        exec docker exec "${TF[@]}" "$CONTAINER" \
+            mpc -h 127.0.0.1 -p 6600 "$cmd" "$@"
+        ;;
+    ms)
+        # Music search: find songs with exact pattern matches (AND by default).
+        # Usage:
+        #   mp3i ms 'wind'                  find songs with "wind"
+        #   mp3i ms '[wind,naruto]'         find songs with BOTH "wind" AND "naruto"
+        #   mp3i ms 'phonk' 'slowed' 'rain' find songs with all three patterns
+        #   mp3i ms -p 'wind'               play first match
+        #   mp3i ms --play '[wind,naruto]'  play first match
+        shift
+        if ! is_running; then
+            echo "mp3i: down — start it with: mp3i up" >&2
+            exit 1
+        fi
+
+        # Parse flags
+        PLAY_FIRST=0
+        patterns=()
+        for arg in "$@"; do
+            case "$arg" in
+                -p|--play)
+                    PLAY_FIRST=1
+                    ;;
+                *)
+                    # Handle array syntax: [pattern1,pattern2,pattern3]
+                    if [[ "$arg" == \[* && "$arg" == *\] ]]; then
+                        # Strip brackets and split by comma
+                        arg="${arg#[}"
+                        arg="${arg%]}"
+                        # Split by comma into array
+                        IFS=',' read -ra arr <<< "$arg"
+                        for p in "${arr[@]}"; do
+                            # Trim whitespace
+                            p=$(printf '%s' "$p" | xargs)
+                            [ -n "$p" ] && patterns+=("$p")
+                        done
+                    else
+                        patterns+=("$arg")
+                    fi
+                    ;;
+            esac
+        done
+
+        if [ ${#patterns[@]} -eq 0 ]; then
+            echo "mp3i ms: no search patterns provided" >&2
+            echo "Usage: mp3i ms 'pattern'" >&2
+            echo "       mp3i ms '[pattern1,pattern2]'" >&2
+            echo "       mp3i ms -p 'pattern'        (play first match)" >&2
+            exit 1
+        fi
+
+        # Build grep filter: all patterns must match (AND logic)
+        # Start with all tracks
+        results="$(docker exec "$CONTAINER" mpc -h 127.0.0.1 -p 6600 listall 2>/dev/null)"
+
+        for pattern in "${patterns[@]}"; do
+            # Filter: each pattern must appear (case-insensitive)
+            results="$(printf '%s' "$results" | grep -i "$pattern")"
+        done
+
+        if [ -z "$results" ]; then
+            echo "mp3i: no matches for: ${patterns[*]}" >&2
+            exit 1
+        fi
+
+        # Count results
+        count=$(printf '%s' "$results" | grep -c .)
+
+        # If --play flag, play the first result
+        if [ "$PLAY_FIRST" -eq 1 ]; then
+            first_song=$(printf '%s' "$results" | head -1)
+            docker exec "$CONTAINER" mpc -h 127.0.0.1 -p 6600 clear >/dev/null
+            printf '%s' "$first_song" | docker exec -i "$CONTAINER" \
+                mpc -h 127.0.0.1 -p 6600 add >/dev/null
+            docker exec "$CONTAINER" mpc -h 127.0.0.1 -p 6600 play >/dev/null
+            echo "playing: $first_song (1 of $count match)"
+            docker exec "$CONTAINER" mpc -h 127.0.0.1 -p 6600 status | head -2
+            exit 0
+        fi
+
+        # Otherwise, display results
+        echo "Found $count song(s) matching: ${patterns[*]}"
+        echo ""
+        printf '%s\n' "$results"
+        exit 0
+        ;;
+    plist)
+        # List playlists + directories with colors and smart column layout.
+        # Usage:
+        #   mp3i plist              auto-size columns based on terminal width
+        #   mp3i plist -c 2         force 2 columns
+        #   mp3i plist -c 3         force 3 columns
+        #   mp3i plist -d 3         also list subfolders down to 3 levels
+        shift
+        COLS=""
+        DEPTH=2
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                -c|--columns) COLS="${2:?-c needs a number}"; shift 2 ;;
+                -d|--depth)   DEPTH="${2:?-d needs a number}"; shift 2 ;;
+                *) echo "mp3i plist: unknown option '$1'" >&2; exit 1 ;;
+            esac
+        done
+        case "$DEPTH" in
+            ''|*[!0-9]*) echo "mp3i plist: -d needs a number, got '$DEPTH'" >&2; exit 1 ;;
+        esac
+        [ "$DEPTH" -lt 1 ] && DEPTH=1
+
+        root="$MUSIC"
+
+        # Collect playlists (strip .txt suffix)
+        # `|| true`: under `set -e` a find over a missing dir would abort the
+        # whole command before the "nothing found" message could be printed.
+        pls_raw=$(find "$root/playlists" -maxdepth 1 -name "*.txt" -type f 2>/dev/null | sed 's|.*/||;s|\.txt$||' | sort || true)
+
+        # Collect directories
+        dirs_raw=$(find "$root" -mindepth 1 -maxdepth 1 -type d ! -name ".*" ! -name "playlists" 2>/dev/null | sed 's|.*/||' | sort || true)
+
+        # Collect subfolders (nested dirs, shown as root-relative paths so they
+        # can be handed straight to `mp3i play`). Listed after the top-level
+        # folders rather than mixed in, so the flat view stays readable.
+        subs_raw=""
+        if [ "$DEPTH" -ge 2 ]; then
+            subs_raw=$(find "$root" -mindepth 2 -maxdepth "$DEPTH" -type d \
+                ! -path '*/.*' ! -path "$root/playlists/*" 2>/dev/null | sort || true)
+        fi
+
+        # Colors (ANSI) - use printf to avoid backslash interpretation issues
+        PLY_COLOR=$(printf '\033[1;35m')    # Magenta
+        DIR_COLOR=$(printf '\033[1;36m')    # Cyan
+        SUB_COLOR=$(printf '\033[0;36m')    # Dim cyan
+        RESET=$(printf '\033[0m')
+
+        # Terminal width
+        term_width="${COLUMNS:-$(tput cols 2>/dev/null || echo 80)}"
+
+        # Auto-detect columns if not specified
+        if [ -z "$COLS" ]; then
+            item_width=28
+            COLS=$(( (term_width - 5) / item_width ))
+            [ "$COLS" -lt 1 ] && COLS=1
+            [ "$COLS" -gt 5 ] && COLS=5
+        fi
+
+        # Check if empty
+        if [ -z "$pls_raw" ] && [ -z "$dirs_raw" ] && [ -z "$subs_raw" ]; then
+            echo "mp3i: no playlists or directories found" >&2
+            exit 1
+        fi
+
+        # Build arrays for proper column layout. `names` holds the bare text so
+        # padding can be computed on visible width — the colored string carries
+        # ~11 invisible bytes of escape codes, and nested subfolder names are
+        # long enough that a fixed %-30s ran adjacent columns together.
+        declare -a items names
+        if [ -n "$pls_raw" ]; then
+            while IFS= read -r p; do
+                items+=("${PLY_COLOR}📀${RESET} $p"); names+=("$p")
+            done <<< "$pls_raw"
+        fi
+        if [ -n "$dirs_raw" ]; then
+            while IFS= read -r d; do
+                items+=("${DIR_COLOR}📁${RESET} $d"); names+=("$d")
+            done <<< "$dirs_raw"
+        fi
+        if [ -n "$subs_raw" ]; then
+            while IFS= read -r s; do
+                items+=("${SUB_COLOR}📂${RESET} ${s#"$root"/}"); names+=("${s#"$root"/}")
+            done <<< "$subs_raw"
+        fi
+
+        total=${#items[@]}
+        rows=$(( (total + COLS - 1) / COLS ))
+
+        # Display header
+        hdr="Playlists (${PLY_COLOR}📀${RESET}) & Directories (${DIR_COLOR}📁${RESET})"
+        [ -n "$subs_raw" ] && hdr="$hdr & Subfolders (${SUB_COLOR}📂${RESET})"
+        echo "$hdr [$COLS col]"
+        echo ""
+
+        # Column layout - fill columns top-to-bottom
+        for ((row = 0; row < rows; row++)); do
+            for ((col = 0; col < COLS; col++)); do
+                idx=$((row + col * rows))
+                if [ $idx -lt $total ]; then
+                    printf "%s" "${items[$idx]}"
+                    # Icon + space = 3 visible columns; pad the rest, and always
+                    # leave at least one space so an over-long name never abuts
+                    # the next column.
+                    pad=$(( 30 - 3 - ${#names[$idx]} ))
+                    [ $pad -lt 1 ] && pad=1
+                    printf "%*s" $pad ""
+                fi
+            done
+            echo ""
+        done
+
+        echo ""
+        echo "Usage: mp3i play <playlist/directory-name>"
+        exit 0
+        ;;
+    p|play)
+        # One verb for "play this thing". Resolves, in order:
+        #   1. a playlist name   (<music>/playlists/<t>.txt)
+        #   2. a directory       (<music>/<t>/)
+        #   3. a fuzzy substring against every track
+        #
+        #   mp3i play hindi -s        directory, random order
+        #   mp3i play rock            playlist
+        #   mp3i play 'glass animals' fuzzy
+        shift
+        if ! is_running; then
+            echo "mp3i: down — start it with: mp3i up" >&2
+            exit 1
+        fi
+        SHUF=0; APPEND=0; TARGET=""
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                -s|--shuffle|--random) SHUF=1; shift ;;
+                -a|--append)           APPEND=1; shift ;;
+                --)                    shift ;;
+                *)                     TARGET="${TARGET:+$TARGET }$1"; shift ;;
+            esac
+        done
+        # No target = resume whatever is loaded. That is what a bare `play`
+        # means everywhere else, and erroring here would leave `resume` as the
+        # only way to un-pause without toggling.
+        if [ -z "$TARGET" ]; then
+            exec docker exec "$CONTAINER" mpc -h 127.0.0.1 -p 6600 play
+        fi
+
+        _mpc() { docker exec "$CONTAINER" mpc -h 127.0.0.1 -p 6600 "$@"; }
+
+        [ "$APPEND" -eq 0 ] && _mpc clear >/dev/null
+
+        if [ -f "$MUSIC/playlists/${TARGET}.txt" ]; then
+            src="playlist '$TARGET'"
+            docker exec "$CONTAINER" mp3i-pl export "$TARGET" >/dev/null
+            _mpc load "$TARGET" >/dev/null
+        elif [ -d "$MUSIC/$TARGET" ]; then
+            src="directory '$TARGET/'"
+            _mpc add "$TARGET" >/dev/null
+        else
+            src="search '$TARGET'"
+            matches="$(_mpc listall 2>/dev/null | grep -i -- "$TARGET" || true)"
+            if [ -z "$matches" ]; then
+                echo "mp3i: nothing matches '$TARGET' — not a playlist, directory, or track." >&2
+                # A typo should not be a dead end. Offer anything sharing a
+                # 4-char prefix or a substring, which catches the common
+                # single-letter slip (motivation-sucess -> motivation-success).
+                {
+                    find "$MUSIC" -maxdepth 1 -mindepth 1 -type d \
+                        ! -name '.*' -printf '%f\n' 2>/dev/null
+                    find "$MUSIC/playlists" -maxdepth 1 -name '*.txt' \
+                        -printf '%f\n' 2>/dev/null | sed 's/\.txt$//'
+                } | sort -u | awk -v q="$(printf '%s' "$TARGET" | tr 'A-Z' 'a-z')" '
+                    { c = tolower($0)
+                      p = substr(q, 1, 4)
+                      if (index(c, p) == 1 || index(c, q) || index(q, c)) print }
+                ' | head -6 | sed 's/^/  /' | {
+                    sug="$(cat)"
+                    if [ -n "$sug" ]; then
+                        echo "mp3i: did you mean:" >&2
+                        printf '%s\n' "$sug" >&2
+                    else
+                        echo "mp3i: list options with  mp3i pl ls  or  ls \"$MUSIC\"" >&2
+                    fi
+                }
+                echo "mp3i: (tab completion avoids this: mp3i play <TAB>)" >&2
+                exit 1
+            fi
+            printf '%s\n' "$matches" \
+                | docker exec -i "$CONTAINER" mpc -h 127.0.0.1 -p 6600 add >/dev/null
+        fi
+
+        # `random` is a mode, not a destructive reorder — `-s` off restores order.
+        if [ "$SHUF" -eq 1 ]; then _mpc random on >/dev/null
+        else                       _mpc random off >/dev/null; fi
+        # Consume deletes tracks as they play, which quietly drains the queue and
+        # breaks `prev`. Never leave it on for a fresh queue.
+        _mpc consume off >/dev/null
+        # `single` stops MPD at the end of the current song — with `repeat` on
+        # that is an infinite loop of ONE track, which looks exactly like a
+        # broken queue: 169 songs loaded and the same one playing forever. A
+        # fresh queue is a request to hear the queue, so single never survives
+        # it. `mp3i single on` still turns it back on deliberately.
+        _mpc single off >/dev/null
+        _mpc play >/dev/null
+
+        n="$(_mpc playlist 2>/dev/null | grep -c . || echo 0)"
+        [ "$SHUF" -eq 1 ] && mode=" (random)" || mode=""
+        echo "playing $n track(s) from ${src}${mode}"
+        _mpc status | head -2
+        exit 0
+        ;;
+    pick)
+        # Interactive fuzzy browser over the whole library.
+        #   type          filter          Tab      multi-select
+        #   Enter         replace queue + play
+        #   Ctrl-A        append to queue
+        #   Ctrl-S        save selection as a playlist
+        #
+        #   mp3i pick -k            stay open after each action (Esc quits)
+        #   mp3i pick -k bonobo     ... starting from a filter
+        shift
+        KEEP=0
+        pick_args=()
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                -k|--keep|--continue) KEEP=1; shift ;;
+                -h|--help)
+                    cat <<'EOF'
+mp3i pick — fzf browser over the whole library.
+
+  type          filter          Tab      multi-select
+  Enter         replace queue + play
+  Ctrl-A        append to queue
+  Ctrl-S        save selection as a playlist
+
+Usage: mp3i pick [-k] [query...]
+
+  -k, --keep, --continue   stay open after each action (Esc quits)
+
+  mp3i pick bonobo         open with an initial filter
+  mp3i pick -k bonobo      ... and stay open
+EOF
+                    exit 0 ;;
+                --)                   shift; break ;;
+                # Reject unknown flags rather than silently eating them as a
+                # search query — `pick -h` used to filter the library for "-h".
+                -?*)                  echo "mp3i pick: unknown flag: $1" >&2
+                                      echo "try: mp3i pick --help" >&2
+                                      exit 2 ;;
+                *)                    pick_args+=("$1"); shift ;;
+            esac
+        done
+        set -- ${pick_args[@]+"${pick_args[@]}"} "$@"
+
+        if ! is_running; then
+            echo "mp3i: down — start it with: mp3i up" >&2
+            exit 1
+        fi
+        command -v fzf >/dev/null 2>&1 || { echo "mp3i: fzf not installed" >&2; exit 2; }
+
+        # Snapshot the library once. In keep mode the picker reopens many
+        # times, and a docker round-trip per round is a visible stall; the
+        # trade is that files added mid-session need a fresh `mp3i pick`.
+        tracks="$(docker exec "$CONTAINER" mpc -h 127.0.0.1 -p 6600 listall 2>/dev/null || true)"
+        if [ -z "$tracks" ]; then
+            echo "mp3i: no tracks in MPD's database — try: mp3i update" >&2
+            exit 1
+        fi
+
+        hdr='Enter=play  Ctrl-A=append  Ctrl-S=save playlist  Tab=multi'
+        [ "$KEEP" -eq 1 ] && hdr="$hdr  |  Esc=quit"
+        query="${*:-}"
+
+        while :; do
+            # --print-query puts the typed query on line 1, so a keep-mode
+            # round can reopen where the last one left off instead of
+            # resetting the filter after every pick.
+            out="$(printf '%s\n' "$tracks" \
+                  | fzf --multi --reverse --height=90% \
+                        --prompt='tracks> ' --query="$query" --print-query \
+                        --expect=ctrl-a,ctrl-s --header="$hdr")" && rc=0 || rc=$?
+            query="$(printf '%s' "$out" | sed -n 1p)"
+            key="$(printf '%s' "$out" | sed -n 2p)"
+            sel="$(printf '%s' "$out" | tail -n +3)"
+
+            # 0 = picked, 1 = query matched nothing, 130 = Esc/Ctrl-C.
+            case "$rc" in
+                0) ;;
+                1) [ "$KEEP" -eq 1 ] && continue || break ;;
+                *) break ;;
+            esac
+            [ -z "$sel" ] && { [ "$KEEP" -eq 1 ] && continue || break; }
+            n="$(printf '%s\n' "$sel" | grep -c .)"
+
+            case "$key" in
+                ctrl-s)
+                    printf 'save as playlist name: ' >&2
+                    read -r plname </dev/tty
+                    if [ -z "$plname" ]; then
+                        [ "$KEEP" -eq 1 ] && continue || break
+                    fi
+                    dest="$MUSIC/playlists/${plname}.txt"
+                    mkdir -p "$MUSIC/playlists"
+                    if [ -e "$dest" ]; then
+                        printf '%s exists. append? [y/N] ' "$dest" >&2
+                        read -r yn </dev/tty
+                        case "$yn" in
+                            [Yy]*) ;;
+                            *) echo "aborted" >&2
+                               [ "$KEEP" -eq 1 ] && continue || break ;;
+                        esac
+                        printf '%s\n' "$sel" >>"$dest"
+                    else
+                        { printf '# %s — saved from mp3i pick\n' "$plname"
+                          printf '%s\n' "$sel"; } >"$dest"
+                    fi
+                    echo "saved $n track(s) -> $dest"
+                    echo "play it with:  mp3i pl play $plname"
+                    ;;
+                ctrl-a)
+                    printf '%s\n' "$sel" | docker exec -i "$CONTAINER" \
+                        mpc -h 127.0.0.1 -p 6600 add
+                    echo "appended $n track(s)"
+                    ;;
+                *)
+                    docker exec "$CONTAINER" mpc -h 127.0.0.1 -p 6600 clear >/dev/null
+                    printf '%s\n' "$sel" | docker exec -i "$CONTAINER" \
+                        mpc -h 127.0.0.1 -p 6600 add
+                    docker exec "$CONTAINER" mpc -h 127.0.0.1 -p 6600 play
+                    echo "playing $n track(s)"
+                    ;;
+            esac
+
+            [ "$KEEP" -eq 1 ] || break
+        done
+        exit 0
+        ;;
+    audio-check)
+        # The ONLY valid proof that sound is leaving the container.
+        #
+        # `mpc outputs` reporting "enabled" means the output is CONFIGURED
+        # enabled, not that it connected — and the visualizer FIFO accepts audio
+        # unconditionally, so MPD reports "playing" with an advancing clock even
+        # when the real sink is dead. Both of those fooled a previous version of
+        # this setup into claiming working audio while it was silent. Only a
+        # host-side sink-input settles it.
+        if ! is_running; then
+            echo "mp3i: down — start it with: mp3i up" >&2
+            exit 1
+        fi
+        if ! command -v pactl >/dev/null 2>&1; then
+            echo "mp3i: pactl not on the host; cannot verify. Install libpulse." >&2
+            exit 2
+        fi
+        state="$(docker exec "$CONTAINER" mpc -h 127.0.0.1 -p 6600 status 2>/dev/null \
+                 | sed -n '2p')"
+        case "$state" in
+            *"[playing]"*) ;;
+            *) echo "mp3i: not playing — start something first, e.g."
+               echo "      mp3i pl play phonk"
+               exit 1 ;;
+        esac
+        if pactl list sink-inputs 2>/dev/null | grep -q "Music Player Daemon"; then
+            echo "mp3i: AUDIO OK — MPD is a live stream on the host sink."
+            pactl list sink-inputs 2>/dev/null \
+                | grep -A1 'Music Player Daemon' | head -2
+            exit 0
+        fi
+        echo "mp3i: NO AUDIO — MPD is 'playing' but has no stream on the host sink." >&2
+        echo "mp3i: that is the silent-failure case. Check the log:" >&2
+        echo "      grep -i 'failed to open' \"$MUSIC/.mp3i/mpd/mpd.log\" | tail" >&2
+        exit 1
+        ;;
+esac
+
+# --- command dispatch -------------------------------------------------------
+
+# Interactive only when we actually have a TTY, so this stays scriptable.
+TTYFLAG=(--interactive)
+[ -t 0 ] && [ -t 1 ] && TTYFLAG=(--interactive --tty)
+
+if is_running; then
+    # Enter the live container: MPD keeps running after this command returns.
+    exec docker exec "${TTYFLAG[@]}" "$CONTAINER" \
+        /usr/local/bin/entrypoint.sh "${@:-rmpc}"
+fi
+
+mount_args
+exec docker run --rm "${TTYFLAG[@]}" "${ARGS[@]}" "$IMAGE" "$@"

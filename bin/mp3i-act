@@ -1,0 +1,317 @@
+#!/usr/bin/env bash
+# mp3i-act — the action surface for whatever item the rmpc TUI cursor is on.
+#
+# rmpc has no notion of a custom "button", but its `ExternalCommand` keybind
+# runs a program with the pane's context in the environment. This script is that
+# program: ONE dispatcher, one key per verb, so growing the toolbox later means
+# adding a verb here (or dropping a script into <music>/.mp3i/actions/) rather
+# than rewiring the config every time.
+#
+#   mp3i-act play        play it right now, queue kept intact
+#   mp3i-act top         put it on top of the queue (plays next)
+#   mp3i-act append      put it at the end of the queue
+#   mp3i-act replace     wipe the queue, play only this
+#   mp3i-act later       save it to the 'later' playlist
+#   mp3i-act back        UNDO the last one of the above
+#   mp3i-act help        page the whole key/verb list through the statusbar
+#   mp3i-act <name>      run <music>/.mp3i/actions/<name> with the same context
+#
+# `back` is what makes the rest safe to press. Every verb that touches the queue
+# snapshots it first — the whole track list, the song, the second you were at —
+# so one key puts you back exactly where you were. It matters more than it looks:
+# with `consume` on, MPD DELETES a track from the queue the moment you play away
+# from it, so without an undo, "play this one song" quietly costs you the queue
+# and there is no `prev` to walk back to. `back` snapshots too, so pressing it
+# twice returns you to where you pressed it — undo and redo are the same key.
+#
+# Context comes from rmpc (verified against rmpc 0.11.0):
+#   SELECTED_SONGS  the item(s) under the cursor / marked — newline separated
+#   FILE            the song that is CURRENTLY PLAYING, regardless of cursor
+#   PID             the rmpc instance, so results can be echoed to its statusbar
+# The cursor wins; FILE is the fallback for panes that expose no item (lyrics,
+# album art), which makes every key still do something sensible there.
+#
+# Standalone use works too — pass paths as arguments instead:
+#   mp3i-act later 'rock/song.mp3'
+
+set -euo pipefail
+
+MPC=(mpc -h 127.0.0.1 -p 6600)
+CFG="${XDG_CONFIG_HOME:-/music/.mp3i}"
+MUSIC="${MP3I_MUSIC_ROOT:-/music}"
+LATER="${MP3I_LATER_PLAYLIST:-later}"
+ACTIONS="${CFG}/actions"
+
+# --- reporting --------------------------------------------------------------
+
+# Every verb ends here. Inside rmpc the terminal belongs to the TUI, so stdout
+# is invisible — the statusbar is the only place a user can actually read this.
+# Outside rmpc there is no PID and stdout is the right channel.
+say() {
+    local level="$1"; shift
+    local msg="$*"
+    if [ -n "${PID:-}" ] && command -v rmpc >/dev/null 2>&1; then
+        rmpc remote --pid "$PID" status "$msg" --level "$level" >/dev/null 2>&1 || true
+    fi
+    if [ "$level" = error ]; then echo "mp3i-act: $msg" >&2; else echo "$msg"; fi
+}
+
+die() { say error "$*"; exit 1; }
+
+# --- target resolution ------------------------------------------------------
+
+usage() {
+    cat >&2 <<'EOF'
+usage: mp3i-act <verb> [file ...]
+
+built-in verbs:
+  play      play now, keeping the rest of the queue
+  top       play next (insert after the current song)
+  append    add to the end of the queue
+  replace   replace the whole queue with this and play
+  later     append to the 'later' playlist
+  back      undo the last of the above (press twice to redo)
+  help      list every mp3i key and verb, one page per press
+
+custom verbs live in <music>/.mp3i/actions/<verb> (executable).
+EOF
+    exit 2
+}
+
+[ $# -ge 1 ] || usage
+VERB="$1"; shift
+
+# --- undo -------------------------------------------------------------------
+
+UNDO_Q="${CFG}/act-undo.m3u"     # the queue, one path per line
+UNDO_AT="${CFG}/act-undo.state"  # where in it playback was
+
+# Deliberately plain files rather than `mpc save`: a stored MPD playlist would
+# show up in rmpc's Playlists tab and in `mp3i pl ls`, and an undo buffer is not
+# something anyone should have to look at.
+snapshot() {
+    local q="${1:-$UNDO_Q}" at="${2:-$UNDO_AT}"
+    mkdir -p "$CFG"
+    "${MPC[@]}" playlist -f %file% >"$q" 2>/dev/null || : >"$q"
+    {
+        printf 'song=%s\n'    "$("${MPC[@]}" current 2>/dev/null || true)"
+        printf 'elapsed=%s\n' "$("${MPC[@]}" status "%currenttime%" 2>/dev/null | head -1)"
+        printf 'state=%s\n'   "$("${MPC[@]}" status "%state%" 2>/dev/null | head -1)"
+    } >"$at"
+}
+
+restore_snapshot() {
+    local q="${1:-$UNDO_Q}" at="${2:-$UNDO_AT}"
+    local song elapsed state pos
+    song="$(sed -n 's/^song=//p'       "$at")"
+    elapsed="$(sed -n 's/^elapsed=//p' "$at")"
+    state="$(sed -n 's/^state=//p'     "$at")"
+
+    "${MPC[@]}" clear >/dev/null
+    if [ -s "$q" ]; then "${MPC[@]}" add <"$q" >/dev/null; fi
+
+    # Restoring the track list is only half of it — landing back on the same song
+    # at the same second is what makes this feel like an undo rather than a
+    # reload. Position is looked up by path because consume/insert will have
+    # shifted every index since the snapshot.
+    if [ -n "$song" ]; then
+        pos="$("${MPC[@]}" playlist -f %file% 2>/dev/null \
+               | grep -n -F -x -- "$song" | head -1 | cut -d: -f1)"
+        if [ -n "$pos" ]; then
+            "${MPC[@]}" play "$pos" >/dev/null
+            if [ -n "$elapsed" ]; then
+                "${MPC[@]}" seek "$elapsed" >/dev/null 2>&1 || true
+            fi
+            if [ "$state" = paused ]; then "${MPC[@]}" pause >/dev/null; fi
+        fi
+    fi
+    # `set -e` turns a trailing false test into a silent abort of the whole
+    # script, which is how a working undo still reported failure to rmpc.
+    return 0
+}
+
+if [ "$VERB" = back ]; then
+    [ -f "$UNDO_AT" ] || die "nothing to undo yet"
+    # Swap rather than consume: the state being undone becomes the new undo
+    # point, so pressing back twice is a redo and nobody gets stranded on the
+    # wrong side of a wrong guess.
+    redo_q="$(mktemp)"; redo_at="$(mktemp)"
+    snapshot "$redo_q" "$redo_at"
+    restore_snapshot "$UNDO_Q" "$UNDO_AT"
+    mv "$redo_q" "$UNDO_Q"; mv "$redo_at" "$UNDO_AT"
+    now="$("${MPC[@]}" current 2>/dev/null || true)"
+    now="$(basename "${now:-nothing}")"
+    len="$("${MPC[@]}" status %length% 2>/dev/null || echo 0)"
+    say info "back to ${now%.*} — $len track(s) in the queue"
+    exit 0
+fi
+
+# --- help -------------------------------------------------------------------
+
+# rmpc has no pager and its statusbar is a single line, so a help *screen* is
+# not on the table — but a single line pressed repeatedly is. Each press shows
+# the next page and the page number, so the list is walkable without leaving
+# the TUI. Outside rmpc there is no statusbar, so the whole thing is printed at
+# once, which is what `mp3i act help` on the host should do anyway.
+#
+# rmpc's own `?` already lists the keybinds; this lists what the KEYS DO and the
+# host verbs behind them, which `?` cannot know about.
+HELP_PAGE="${CFG}/act-help.page"
+
+help_pages() {
+    cat <<'EOF'
+mp = play now (queue kept) | mt = play next | ma = append to the queue
+mR = replace the whole queue | ml = save to the 'later' playlist
+mb = UNDO the last of those — press twice to redo
+mh = this help | ? = rmpc's own keybind list | <Space> = mark several
+host: mp3i play <name> | mp3i pick -k (fzf, Ctrl-S saves a playlist)
+host: mp3i pl ls / new / add / play / doctor | mp3i act <verb> [file]
+custom verb = drop an executable in <music>/.mp3i/actions/<name>
+EOF
+}
+
+if [ "$VERB" = help ] || [ "$VERB" = "--help" ]; then
+    total="$(help_pages | grep -c .)"
+    if [ -z "${PID:-}" ]; then
+        help_pages
+        exit 0
+    fi
+    page=0
+    if [ -f "$HELP_PAGE" ]; then page="$(cat "$HELP_PAGE" 2>/dev/null || echo 0)"; fi
+    case "$page" in ''|*[!0-9]*) page=0 ;; esac
+    page=$(( page % total + 1 ))
+    mkdir -p "$CFG"
+    printf '%s\n' "$page" >"$HELP_PAGE"
+    line="$(help_pages | sed -n "${page}p")"
+    # Long enough to read a line of keys, short enough that it clears itself.
+    rmpc remote --pid "$PID" status "[$page/$total] $line" --level info \
+        --timeout 12000 >/dev/null 2>&1 || true
+    exit 0
+fi
+
+# Explicit arguments beat the environment, so the script stays scriptable.
+TARGETS=()
+if [ $# -gt 0 ]; then
+    TARGETS=("$@")
+elif [ -n "${SELECTED_SONGS:-}" ]; then
+    while IFS= read -r line; do
+        if [ -n "$line" ]; then TARGETS+=("$line"); fi
+    done <<<"$SELECTED_SONGS"
+elif [ -n "${FILE:-}" ]; then
+    TARGETS=("$FILE")
+else
+    # Called from the host, where rmpc set nothing. "The current item" still has
+    # an obvious meaning there — whatever MPD is on — so `mp3i act later` with no
+    # argument saves the song you are hearing.
+    current="$("${MPC[@]}" current 2>/dev/null || true)"
+    if [ -n "$current" ]; then TARGETS=("$current"); fi
+fi
+
+[ ${#TARGETS[@]} -gt 0 ] || die "nothing under the cursor and nothing playing"
+
+# What to call the thing in a status message: one track by name, many by count.
+if [ ${#TARGETS[@]} -eq 1 ]; then
+    LABEL="$(basename "${TARGETS[0]}")"
+    LABEL="${LABEL%.*}"
+else
+    LABEL="${#TARGETS[@]} tracks"
+fi
+
+# --- queue helpers ----------------------------------------------------------
+
+queue_len() { "${MPC[@]}" status %length% 2>/dev/null || echo 0; }
+
+# `mpc insert` always lands directly after the CURRENT song, so inserting a list
+# front-to-back would reverse it. Walk backwards and the original order survives.
+insert_all() {
+    local i
+    for (( i = ${#TARGETS[@]} - 1; i >= 0; i-- )); do
+        "${MPC[@]}" insert "${TARGETS[$i]}" >/dev/null
+    done
+}
+
+add_all() {
+    printf '%s\n' "${TARGETS[@]}" | "${MPC[@]}" add >/dev/null
+}
+
+# --- built-in verbs ---------------------------------------------------------
+
+# Anything below that moves playback or edits the queue is undoable. `later`
+# does neither, so it must NOT overwrite the undo point — losing your way back
+# because you bookmarked a track would be exactly the wrong trade.
+case "$VERB" in
+    play|top|next|append|add|replace) snapshot ;;
+esac
+
+case "$VERB" in
+    play)
+        # "Play now" must not cost the user their queue — that is what `replace`
+        # is for. Insert next, then step onto it. With an empty or stopped queue
+        # there is no "next" to step onto, so fall back to a plain add + play.
+        before="$(queue_len)"
+        if [ "$before" -eq 0 ] || [ -z "$("${MPC[@]}" current 2>/dev/null)" ]; then
+            add_all
+            "${MPC[@]}" play $(( before + 1 )) >/dev/null
+        else
+            insert_all
+            "${MPC[@]}" next >/dev/null
+        fi
+        say info "playing $LABEL"
+        ;;
+    top|next)
+        insert_all
+        say info "next up: $LABEL"
+        ;;
+    append|add)
+        add_all
+        say info "queued $LABEL"
+        ;;
+    replace)
+        "${MPC[@]}" clear >/dev/null
+        add_all
+        "${MPC[@]}" play >/dev/null
+        say info "queue replaced with $LABEL — 'mb' brings it back"
+        ;;
+    later)
+        # The .txt playlist is the source of truth (see mp3i-pl), so this writes
+        # a literal relative-path line and lets mp3i-pl re-resolve the index.
+        # Appending a duplicate would silently grow the file forever, hence the
+        # membership check before writing.
+        dest="${MUSIC}/playlists/${LATER}.txt"
+        added=0; dupes=0
+        for t in "${TARGETS[@]}"; do
+            if [ -f "$dest" ] && grep -qxF -- "$t" "$dest"; then
+                dupes=$(( dupes + 1 ))
+                continue
+            fi
+            mp3i-pl add "$LATER" "$t" >/dev/null
+            added=$(( added + 1 ))
+        done
+        if [ "$added" -eq 0 ]; then
+            say warn "$LABEL already in '$LATER'"
+        elif [ "$dupes" -gt 0 ]; then
+            say info "saved $added to '$LATER' ($dupes already there)"
+        else
+            say info "saved $LABEL for later -> '$LATER'"
+        fi
+        ;;
+    --install-keybinds)
+        exec mp3i-act-install
+        ;;
+    *)
+        # The extension point: any executable in <music>/.mp3i/actions/ becomes a
+        # verb, so new tooling is a file drop plus one keybind — no rebuild.
+        script="${ACTIONS}/${VERB}"
+        [ -x "$script" ] || die "no such action '$VERB' (and $script is not executable)"
+        export MP3I_FILES
+        MP3I_FILES="$(printf '%s\n' "${TARGETS[@]}")"
+        export MP3I_FILE="${TARGETS[0]}"
+        export MP3I_LABEL="$LABEL"
+        export MP3I_MUSIC_ROOT="$MUSIC"
+        if out="$("$script" "${TARGETS[@]}" 2>&1)"; then
+            say info "${out:-$VERB: $LABEL}"
+        else
+            die "${out:-$VERB failed}"
+        fi
+        ;;
+esac

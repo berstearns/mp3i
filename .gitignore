@@ -1,0 +1,10 @@
+# Machine-local settings (copy .envrc.example to .envrc and edit)
+.envrc
+
+# Personal library snapshot — regenerate with:
+#   scripts/AUTO-search-backtest.sh --refresh
+tests/library-snapshot.txt
+
+# Logs and scratch
+*.log
+*.tmp

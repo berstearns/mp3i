@@ -1,0 +1,10 @@
+# mp3i pick — search regression dataset (append-only; one past failure per line)
+# Columns (TAB-separated):
+#   query        the text typed at the `tracks>` prompt
+#   expected     the track path that SHOULD be the best match
+#   max_rank     highest acceptable position for `expected` (1 = must be first)
+#   date         when the failure was observed (YYYY-MM-DD)
+#   note         what went wrong, in your words
+# Add a line each time real usage disappoints you, then run:
+#   scripts/AUTO-search-backtest.sh
+be that guy	be-that-guy.mp3	1	2026-08-26	typed with spaces; had to retype with dashes to land the track

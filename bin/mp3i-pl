@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+"""mp3i pl — plaintext playlists, backed by a sqlite index, played through MPD.
+
+Design: the .txt files under <music>/playlists/ are the source of truth. They are
+human-editable and diffable. The sqlite db at <music>/.mp3i/playlists.db is a
+derived index — delete it and it rebuilds. Nothing is ever written back into a
+.txt by anything except `pl add`, and no audio file is ever touched.
+
+Line grammar inside a playlist .txt:
+
+    # comment                     ignored, as are blank lines
+    rock/song.mp3                 path relative to the music root
+    /old/abs/path/song.mp3        absolute path -> matched by BASENAME
+    rock/*.mp3                    glob, relative to the music root
+    re:^phonk.*slowed             regex against the relative path
+    ~glass animals heat           all tokens must appear (case-insensitive)
+    @other-playlist               include another playlist by name
+    !pimsleur                     drop already-matched entries containing this
+
+Anything not matching a prefix is treated as ~fuzzy if it has no path separator,
+otherwise as a literal relative path.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+from datetime import datetime, timezone
+
+MUSIC = os.environ.get("MP3I_MUSIC_ROOT", "/music")
+PLDIR = os.path.join(MUSIC, "playlists")
+CFG = os.environ.get("XDG_CONFIG_HOME", os.path.join(MUSIC, ".mp3i"))
+DB = os.path.join(CFG, "playlists.db")
+MPD_PLDIR = os.path.join(CFG, "mpd", "playlists")
+
+# Must stay a superset of what MPD will actually index, or playlists silently
+# cannot reference playable files. This library is YouTube rips, so a lot of the
+# audio arrives inside .mp4/.webm containers — MPD decodes those fine, and
+# omitting them here hid 123 playable files from `pl search` and every pattern.
+AUDIO_EXT = {
+    ".mp3", ".flac", ".m4a", ".ogg", ".opus", ".wav",
+    ".wma", ".aac", ".alac", ".aiff", ".ape", ".mpc",
+    ".mp4", ".webm", ".mkv", ".m4b", ".oga", ".wv",
+}
+
+
+# --------------------------------------------------------------------------- db
+
+
+def db_connect() -> sqlite3.Connection:
+    os.makedirs(CFG, exist_ok=True)
+    con = sqlite3.connect(DB)
+    con.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS tracks (
+            rel   TEXT PRIMARY KEY,
+            size  INTEGER,
+            mtime REAL
+        );
+        CREATE TABLE IF NOT EXISTS playlists (
+            name          TEXT PRIMARY KEY,
+            path          TEXT,
+            mtime         REAL,
+            n_resolved    INTEGER,
+            n_unresolved  INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS entries (
+            playlist TEXT,
+            pos      INTEGER,
+            rel      TEXT
+        );
+        CREATE TABLE IF NOT EXISTS history (
+            ts       TEXT,
+            playlist TEXT,
+            n        INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS entries_pl ON entries(playlist);
+        """
+    )
+    return con
+
+
+def index_tracks(con: sqlite3.Connection, quiet: bool = False) -> int:
+    rows = []
+    for dirpath, dirnames, filenames in os.walk(MUSIC):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for fn in filenames:
+            if os.path.splitext(fn)[1].lower() not in AUDIO_EXT:
+                continue
+            full = os.path.join(dirpath, fn)
+            rel = os.path.relpath(full, MUSIC)
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            rows.append((rel, st.st_size, st.st_mtime))
+    con.execute("DELETE FROM tracks")
+    con.executemany("INSERT OR REPLACE INTO tracks VALUES (?,?,?)", rows)
+    con.commit()
+    if not quiet:
+        print(f"indexed {len(rows)} tracks under {MUSIC}")
+    return len(rows)
+
+
+def all_rels(con: sqlite3.Connection) -> list[str]:
+    rels = [r[0] for r in con.execute("SELECT rel FROM tracks ORDER BY rel")]
+    if not rels:
+        index_tracks(con, quiet=True)
+        rels = [r[0] for r in con.execute("SELECT rel FROM tracks ORDER BY rel")]
+    return rels
+
+
+# --------------------------------------------------------------- playlist files
+
+
+def playlist_path(name: str) -> str:
+    if name.endswith(".txt"):
+        name = name[:-4]
+    return os.path.join(PLDIR, name + ".txt")
+
+
+def list_playlists() -> list[str]:
+    if not os.path.isdir(PLDIR):
+        return []
+    return sorted(
+        f[:-4] for f in os.listdir(PLDIR)
+        if f.endswith(".txt") and not f.startswith(".")
+    )
+
+
+def resolve(name: str, con: sqlite3.Connection,
+            _seen: set[str] | None = None) -> tuple[list[str], list[str]]:
+    """Return (resolved relative paths in order, unresolved source lines)."""
+    _seen = _seen or set()
+    if name in _seen:
+        return [], [f"@{name} (circular include, skipped)"]
+    _seen.add(name)
+
+    path = playlist_path(name)
+    if not os.path.isfile(path):
+        return [], [f"(playlist file not found: {path})"]
+
+    rels = all_rels(con)
+    lower = {r: r.lower() for r in rels}
+    by_base: dict[str, list[str]] = {}
+    for r in rels:
+        by_base.setdefault(os.path.basename(r).lower(), []).append(r)
+
+    out: list[str] = []
+    unresolved: list[str] = []
+    seen_out: set[str] = set()
+
+    def emit(matches: list[str]) -> int:
+        n = 0
+        for m in matches:
+            if m not in seen_out:
+                seen_out.add(m)
+                out.append(m)
+                n += 1
+        return n
+
+    def take(line: str, matches: list[str], reason: str) -> None:
+        """Record matches, flagging a line only when it matched NOTHING.
+
+        A line whose every hit was already added by an earlier line is not a
+        problem — conflating that with "matched nothing" produces false
+        negatives (e.g. `re:montagem` after `re:phonk` already caught them).
+        """
+        if not matches:
+            unresolved.append(f"{line}   -> {reason}")
+            return
+        emit(matches)
+
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+
+            if line.startswith("@"):
+                sub, _ = resolve(line[1:].strip(), con, _seen)
+                emit(sub)
+                continue
+
+            if line.startswith("!"):
+                pat = line[1:].strip().lower()
+                keep = [o for o in out if pat not in o.lower()]
+                seen_out.intersection_update(keep)
+                out[:] = keep
+                continue
+
+            if line.startswith("re:"):
+                try:
+                    rx = re.compile(line[3:].strip(), re.IGNORECASE)
+                except re.error as exc:
+                    unresolved.append(f"{line}   -> bad regex: {exc}")
+                    continue
+                take(line, [r for r in rels if rx.search(r)], "no match")
+                continue
+
+            if line.startswith("~"):
+                toks = line[1:].lower().split()
+                take(line, [r for r in rels if all(t in lower[r] for t in toks)],
+                     "no match")
+                continue
+
+            # Absolute path from an older layout: fall back to basename lookup.
+            if line.startswith("/"):
+                base = os.path.basename(line).lower()
+                take(line, by_base.get(base, []),
+                     f"basename not under {MUSIC}")
+                continue
+
+            if any(c in line for c in "*?["):
+                take(line, [r for r in rels if fnmatch.fnmatch(r, line)],
+                     "glob matched nothing")
+                continue
+
+            if os.path.isfile(os.path.join(MUSIC, line)):
+                emit([line])
+                continue
+
+            if "/" not in line:
+                toks = line.lower().split()
+                take(line, [r for r in rels if all(t in lower[r] for t in toks)],
+                     "no fuzzy match")
+                continue
+
+            unresolved.append(f"{line}   -> not found")
+
+    return out, unresolved
+
+
+def record(con: sqlite3.Connection, name: str,
+           tracks: list[str], unresolved: list[str]) -> None:
+    path = playlist_path(name)
+    mtime = os.path.getmtime(path) if os.path.isfile(path) else 0.0
+    con.execute(
+        "INSERT OR REPLACE INTO playlists VALUES (?,?,?,?,?)",
+        (name, path, mtime, len(tracks), len(unresolved)),
+    )
+    con.execute("DELETE FROM entries WHERE playlist=?", (name,))
+    con.executemany(
+        "INSERT INTO entries VALUES (?,?,?)",
+        [(name, i, r) for i, r in enumerate(tracks)],
+    )
+    con.commit()
+
+
+# ---------------------------------------------------------------------- mpd i/o
+
+
+def mpc(*args: str, check: bool = True) -> str:
+    res = subprocess.run(
+        ["mpc", "-h", "127.0.0.1", "-p", "6600", *args],
+        capture_output=True, text=True,
+    )
+    if check and res.returncode != 0:
+        sys.exit(f"mp3i pl: mpc {' '.join(args)} failed: {res.stderr.strip()}")
+    return res.stdout
+
+
+def write_m3u(name: str, tracks: list[str]) -> str:
+    os.makedirs(MPD_PLDIR, exist_ok=True)
+    dest = os.path.join(MPD_PLDIR, f"{name}.m3u")
+    with open(dest, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(tracks) + ("\n" if tracks else ""))
+    return dest
+
+
+def load_into_mpd(name: str, tracks: list[str], append: bool) -> None:
+    write_m3u(name, tracks)
+    if not append:
+        mpc("clear")
+    # `mpc load` reads from MPD's own playlist_directory, so MPD does the work.
+    mpc("load", name)
+
+
+# --------------------------------------------------------------------- commands
+
+
+def cmd_ls(args, con) -> None:
+    names = list_playlists()
+    if not names:
+        print(f"no playlists yet. create one:  mp3i pl new <name>")
+        print(f"they live in {PLDIR}/")
+        return
+    for n in names:
+        tracks, unresolved = resolve(n, con)
+        record(con, n, tracks, unresolved)
+        flag = f"  ({len(unresolved)} unresolved)" if unresolved else ""
+        print(f"{len(tracks):>5}  {n}{flag}")
+
+
+def cmd_show(args, con) -> None:
+    tracks, unresolved = resolve(args.name, con)
+    record(con, args.name, tracks, unresolved)
+    for i, t in enumerate(tracks, 1):
+        print(f"{i:>4}  {t}")
+    if unresolved:
+        print(f"\n{len(unresolved)} unresolved line(s) — see `mp3i pl doctor {args.name}`",
+              file=sys.stderr)
+
+
+def cmd_doctor(args, con) -> None:
+    tracks, unresolved = resolve(args.name, con)
+    record(con, args.name, tracks, unresolved)
+    print(f"{args.name}: {len(tracks)} resolved, {len(unresolved)} unresolved")
+    for u in unresolved:
+        print(f"  {u}")
+    if not unresolved:
+        print("  all lines resolve.")
+
+
+def cmd_play(args, con) -> None:
+    tracks, unresolved = resolve(args.name, con)
+    record(con, args.name, tracks, unresolved)
+    if not tracks:
+        sys.exit(f"mp3i pl: '{args.name}' resolved to 0 tracks; nothing to play. "
+                 f"Run: mp3i pl doctor {args.name}")
+    load_into_mpd(args.name, tracks, append=args.append)
+    if args.shuffle:
+        mpc("shuffle")
+    if not args.append:
+        mpc("play")
+    con.execute(
+        "INSERT INTO history VALUES (?,?,?)",
+        (datetime.now(timezone.utc).isoformat(timespec="seconds"),
+         args.name, len(tracks)),
+    )
+    con.commit()
+    verb = "queued" if args.append else "playing"
+    print(f"{verb} {len(tracks)} track(s) from '{args.name}'")
+    if unresolved:
+        print(f"note: {len(unresolved)} line(s) did not resolve "
+              f"(mp3i pl doctor {args.name})", file=sys.stderr)
+    print(mpc("status").strip())
+
+
+def cmd_new(args, con) -> None:
+    os.makedirs(PLDIR, exist_ok=True)
+    path = playlist_path(args.name)
+    if os.path.exists(path):
+        sys.exit(f"mp3i pl: {path} already exists")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(
+            f"# {args.name}\n"
+            "# one entry per line:\n"
+            "#   rock/song.mp3      relative path        rock/*.mp3     glob\n"
+            "#   ~glass animals     fuzzy (all tokens)   re:^phonk      regex\n"
+            "#   @other-playlist    include              !pimsleur      exclude\n"
+        )
+    print(f"created {path}")
+
+
+def cmd_add(args, con) -> None:
+    os.makedirs(PLDIR, exist_ok=True)
+    path = playlist_path(args.name)
+    if not os.path.exists(path):
+        cmd_new(args, con)
+    entry = " ".join(args.pattern)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(entry + "\n")
+    tracks, unresolved = resolve(args.name, con)
+    record(con, args.name, tracks, unresolved)
+    print(f"added '{entry}' to {args.name} — now {len(tracks)} track(s)")
+
+
+def cmd_search(args, con) -> None:
+    toks = [t.lower() for t in args.query]
+    hits = [r for r in all_rels(con) if all(t in r.lower() for t in toks)]
+    for h in hits[: args.limit]:
+        print(h)
+    if len(hits) > args.limit:
+        print(f"... {len(hits) - args.limit} more (use --limit)", file=sys.stderr)
+
+
+def cmd_index(args, con) -> None:
+    index_tracks(con)
+
+
+def cmd_export(args, con) -> None:
+    tracks, _ = resolve(args.name, con)
+    dest = write_m3u(args.name, tracks)
+    print(f"wrote {len(tracks)} track(s) -> {dest}")
+    print("MPD sees it natively:  mp3i mpc load " + args.name)
+
+
+def cmd_stats(args, con) -> None:
+    n_tracks = con.execute("SELECT COUNT(*) FROM tracks").fetchone()[0]
+    print(f"music root   {MUSIC}")
+    print(f"playlist dir {PLDIR}")
+    print(f"sqlite db    {DB}")
+    print(f"tracks       {n_tracks}")
+    print(f"playlists    {len(list_playlists())}")
+    rows = con.execute(
+        "SELECT playlist, COUNT(*), MAX(ts) FROM history GROUP BY playlist "
+        "ORDER BY 2 DESC LIMIT 10"
+    ).fetchall()
+    if rows:
+        print("\nmost played:")
+        for name, n, last in rows:
+            print(f"  {n:>4}x  {name}  (last {last})")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(prog="mp3i pl", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("ls", help="list playlists and resolved track counts")
+
+    for name, fn, helptext in (
+        ("show", cmd_show, "print the resolved tracks"),
+        ("doctor", cmd_doctor, "show lines that do not resolve"),
+        ("export", cmd_export, "write a native MPD .m3u"),
+    ):
+        sp = sub.add_parser(name, help=helptext)
+        sp.add_argument("name")
+
+    sp = sub.add_parser("play", help="load into MPD and play")
+    sp.add_argument("name")
+    sp.add_argument("-a", "--append", action="store_true",
+                    help="append to the queue instead of replacing it")
+    sp.add_argument("-s", "--shuffle", action="store_true")
+
+    sp = sub.add_parser("new", help="create an empty playlist")
+    sp.add_argument("name")
+
+    sp = sub.add_parser("add", help="append a line to a playlist")
+    sp.add_argument("name")
+    sp.add_argument("pattern", nargs="+")
+
+    sp = sub.add_parser("search", help="search the track index")
+    sp.add_argument("query", nargs="+")
+    sp.add_argument("--limit", type=int, default=50)
+
+    sub.add_parser("index", help="rebuild the sqlite track index")
+    sub.add_parser("stats", help="show index and play history")
+
+    args = p.parse_args()
+    con = db_connect()
+    handlers = {
+        "ls": cmd_ls, "show": cmd_show, "doctor": cmd_doctor, "play": cmd_play,
+        "new": cmd_new, "add": cmd_add, "search": cmd_search,
+        "index": cmd_index, "stats": cmd_stats, "export": cmd_export,
+    }
+    handlers[args.cmd](args, con)
+
+
+if __name__ == "__main__":
+    main()

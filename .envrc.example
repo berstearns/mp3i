@@ -1,0 +1,4 @@
+# Copy to .envrc (gitignored) and adjust for your machine.
+alias m="./mp3i"
+# Where your music lives on the host (defaults to ~/Music if unset):
+#export MP3I_MUSIC="$HOME/Music"

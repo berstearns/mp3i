@@ -1,0 +1,52 @@
+# beets inside mp3i — library CATALOG, tuned for an existing rip library.
+#
+# SAFETY STANCE: this config never moves, copies, or rewrites your audio files.
+# The library here is ~1700 YouTube-style rips with empty tags, organized by
+# filename and by topical subfolder (rock/, arabic/, pimsleur/, podcasts/, ...).
+# That folder structure IS the metadata, so beets is set up to index it in place
+# rather than impose an $albumartist/$album tree on it.
+#
+#   mp3i beet import -A /music/rock    catalog a folder, no autotagging
+#   mp3i beet ls rock                  query
+#   mp3i beet stats
+#
+# Every destructive capability below is OFF and must be turned on deliberately.
+
+directory: /music
+library: /music/.mp3i/beets/library.db
+
+import:
+    copy: no          # do NOT duplicate 31GB into a new tree
+    move: no          # do NOT relocate anything
+    write: no         # do NOT rewrite tags in your files
+    autotag: no       # untagged rips have nothing for MusicBrainz to match
+    resume: ask
+    incremental: yes  # already-catalogued dirs are skipped; re-runs are cheap
+    log: /music/.mp3i/beets/import.log
+
+# Inert while copy/move are both `no`. Only consulted if you deliberately enable
+# them — and doing so on this library would flatten the topical folders.
+paths:
+    default: $albumartist/$album%aunique{}/$track $title
+    singleton: Non-Album/$artist/$title
+    comp: Compilations/$album%aunique{}/$track $title
+
+plugins: fromfilename duplicates info missing edit mpdupdate
+
+# Best available metadata source here: parse artist/title out of the filename.
+# Read-only — it populates the beets DB, not the files.
+
+# Nudge MPD's DB the instant a catalog run finishes.
+mpd:
+    host: 127.0.0.1
+    port: 6600
+
+# --- Everything below modifies audio files. Deliberately disabled. -----------
+# Enable one at a time, on a copy, and verify before running library-wide.
+#
+# fetchart:      {auto: no}    downloads cover art
+# embedart:      {auto: no}    writes art INTO each audio file
+# replaygain:    {auto: no}    writes RG tags INTO each audio file
+#                              (backend: ffmpeg — already in the image)
+# scrub:         {auto: no}    strips ALL existing tags before rewrite
+# lyrics:        {auto: no}    one network call per track
